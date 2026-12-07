@@ -90,6 +90,29 @@ jobs:
           "
           echo "OK: 白名单补丁已应用（1991 ids）"
 
+      - name: Stub missing private AutoFish script (public tag)
+        shell: bash
+        run: |
+          set -e
+          cd source
+          F=src/server/scripts/Custom/custom_script_loader.cpp
+          test -f "$F" || { echo "::error::缺少 $F"; exit 1; }
+          # leewheel tag 的 .gitignore 忽略 src/server/scripts/Custom/*，私有的
+          # AutoFish.cpp 从未进入公开仓库；直接链接会报 LNK2019: AddSC_AutoFish。
+          # 只把「声明」字节级替换为空实现，保留调用点和其余 11 个 AddSC_ 脚本。
+          python -c "
+          p = '$F'
+          b = open(p, 'rb').read()
+          decl = b'void AddSC_AutoFish();'
+          assert decl in b and b'AddSC_AutoFish();' in b, 'unexpected loader content'
+          b = b.replace(decl, b'void AddSC_AutoFish() {}  // stub: private AutoFish.cpp is gitignored', 1)
+          open(p, 'wb').write(b)
+          print('stubbed AddSC_AutoFish')
+          "
+          grep -q 'void AddSC_AutoFish() {}' "$F"
+          grep -q 'AddSC_AutoFish();' "$F"
+          echo "OK: AutoFish 未解析符号已消除（其余 11 个 AddSC_ 保持原样）"
+
       - name: Cache Boost + MySQL
         uses: actions/cache@v4
         with:
