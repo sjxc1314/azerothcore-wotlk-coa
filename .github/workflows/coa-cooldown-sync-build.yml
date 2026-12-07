@@ -1,0 +1,320 @@
+# COA 冷却同步：云端编译 worldserver.exe
+#
+# 放到仓库：.github/workflows/coa-cooldown-sync-build.yml
+# 同时提交：.github/coa-cooldown-sync/cooldown_packet_sync_whitelist.patch
+#
+# 设计要点（与官方 upstream windows_build.yml 的差异，均因 leewheel 源码环境不同）：
+#   1) 双 checkout：补丁包从「触发分支」取，源码固定检出于 COA-UPDATE-202612071450，
+#      保证白名单补丁的基线精确匹配，用户不需要专门建分支改源码。
+#   2) leewheel 12/7 tag 的 deps/boost/CMakeLists.txt 是
+#        find_package(Boost 1.78 REQUIRED CONFIG COMPONENTS filesystem program_options iostreams regex thread)
+#      即 CMake 4.x 的 CONFIG 模式（注释明确写 vcpkg 1.91），不能沿用官方 CI 的 MODULE/FindBoost 假设。
+#      本 workflow 装官方 CI 同款 Boost 1.87 预编译包，再解析/补出 BoostConfig.cmake，
+#      并在真正编译前做一次 CMake 预检，2 分钟内 fail-fast，避免 6 小时白跑。
+#   3) CTOOLS_BUILD=all 与官方 CI 一致（不用未经验证的 none）。
+#
+# 本 workflow 不修改任何游戏文件、DBC 或数据库，只产出 artifact。
+# 产物是「重新编译的完整服务端」，与线上 86.7MB 官方 exe 不是同一构建；
+# 下载后请先用 deploy_cooldown_sync.py 的 verify / 导入表比对再决定替换。
+
+name: COA cooldown-sync worldserver build
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: '源码 tag / 分支（白名单补丁的基线）'
+        required: true
+        default: 'COA-UPDATE-202612071450'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coa-cooldown-sync-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      BOOST_ROOT: C:\local\boost_1_87_0
+      Boost_ROOT: C:\local\boost_1_87_0
+
+    steps:
+      # buildkit = 触发分支，含本 workflow + 补丁文件
+      - name: Checkout build kit (workflow + patch)
+        uses: actions/checkout@v4
+        with:
+          path: buildkit
+
+      # source = 固定基线源码，补丁应用与编译都在这里进行
+      - name: Checkout source baseline
+        uses: actions/checkout@v4
+        with:
+          repository: leewheel/azerothcore-wotlk-coa
+          ref: ${{ inputs.source_ref }}
+          path: source
+          fetch-depth: 1
+
+      - name: Verify source baseline
+        shell: bash
+        run: |
+          set -e
+          echo "workflow ref = ${{ github.ref }} | source ref = ${{ inputs.source_ref }}"
+          cd source
+          echo "HEAD = $(git rev-parse HEAD)"
+          grep -q 'void Player::AddSpellAndCategoryCooldowns' src/server/game/Entities/Player/Player.cpp
+          grep -q 'bool needsCooldownPacket = false;' src/server/game/Entities/Player/Player.cpp
+          echo "OK: 12/7 冷却函数锚点齐全，基线匹配"
+
+      - name: Apply whitelist cooldown patch
+        shell: bash
+        run: |
+          set -e
+          P=buildkit/.github/coa-cooldown-sync/cooldown_packet_sync_whitelist.patch
+          test -f "$P" || { echo "::error::缺少 $P，请把补丁文件一起提交"; exit 1; }
+          cd source
+          git apply --check "../$P"
+          git apply "../$P"
+          grep -q '#include "CoaNewClassSpellIds.h"' src/server/game/Entities/Player/Player.cpp
+          grep -q 'IsNewClassSpell(spellInfo->Id)' src/server/game/Entities/Player/Player.cpp
+          test -f src/server/game/Entities/Player/CoaNewClassSpellIds.h
+          python -c "
+          import re
+          s = open('src/server/game/Entities/Player/CoaNewClassSpellIds.h', encoding='utf-8').read()
+          body = s.split('NewClassSpellIds[] =')[1].split('};')[0]
+          n = len(re.findall(r'\b\d{3,7}\b', body))
+          print('whitelist ids =', n)
+          assert n == 1991, 'whitelist count mismatch'
+          "
+          echo "OK: 白名单补丁已应用（1991 ids）"
+
+      - name: Cache Boost + MySQL
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\local\boost_1_87_0
+            C:\tools\mysql\current
+          key: coa-win-boost-1.87.0-mysql-8.4.9-v2
+
+      - name: Install Boost 1.87 / MySQL 8.4.9 / OpenSSL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # --- Boost 1.87.0 (msvc-14.3, 64-bit) 预编译包 -> C:\local\boost_1_87_0 ---
+          if (-not (Test-Path 'C:\local\boost_1_87_0\boost\version.hpp')) {
+            $boostExe = Join-Path $env:RUNNER_TEMP 'boost.exe'
+            $boostUrl = 'https://downloads.sourceforge.net/project/boost/boost-binaries/1.87.0/boost_1_87_0-msvc-14.3-64.exe'
+            $req = @{ Uri = $boostUrl; OutFile = $boostExe; UserAgent = 'coa-ci'
+                      ConnectionTimeoutSeconds = 60; OperationTimeoutSeconds = 60 }
+            $ok = $false
+            for ($i = 1; $i -le 3; $i++) {
+              try {
+                Invoke-WebRequest @req
+                $mb = (Get-Item $boostExe).Length / 1MB
+                if ($mb -lt 50) { throw "got $([int]$mb) MB, likely an HTML page" }
+                $ok = $true; break
+              } catch {
+                Write-Host "Boost download attempt $i failed: $($_.Exception.Message)"
+                if ($i -eq 3) { throw }
+                Start-Sleep -Seconds 15
+              }
+            }
+            $p = Start-Process -FilePath $boostExe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/DIR=C:\local\boost_1_87_0' -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "Boost installer exit $($p.ExitCode)" }
+          }
+          if (-not (Test-Path 'C:\local\boost_1_87_0\boost\version.hpp')) { throw 'Boost headers missing' }
+          if (-not (Test-Path 'C:\local\boost_1_87_0\lib64-msvc-14.3')) { throw 'Boost prebuilt libs missing' }
+
+          # --- MySQL 8.4 client headers + libs -> C:\tools\mysql\current ---
+          if (-not (Test-Path 'C:\tools\mysql\current\lib\mysqlclient.lib')) {
+            $mysqlZip = Join-Path $env:RUNNER_TEMP 'mysql.zip'
+            Invoke-WebRequest -Uri 'https://cdn.mysql.com/archives/mysql-8.4/mysql-8.4.9-winx64.zip' -OutFile $mysqlZip -UserAgent 'Mozilla/5.0'
+            if (((Get-Item $mysqlZip).Length / 1MB) -lt 50) { throw 'MySQL zip too small' }
+            New-Item -ItemType Directory -Force -Path 'C:\tools\mysql' | Out-Null
+            Expand-Archive -Path $mysqlZip -DestinationPath 'C:\tools\mysql' -Force
+            if (Test-Path 'C:\tools\mysql\current') { Remove-Item -Recurse -Force 'C:\tools\mysql\current' }
+            Rename-Item 'C:\tools\mysql\mysql-8.4.9-winx64' 'C:\tools\mysql\current'
+          }
+          if (-not (Test-Path 'C:\tools\mysql\current\lib\mysqlclient.lib')) { throw 'mysqlclient.lib missing' }
+
+          # --- OpenSSL：runner 镜像自带 ---
+          $ssl = @($env:OPENSSL_ROOT_DIR, 'C:\Program Files\OpenSSL', 'C:\Program Files\OpenSSL-Win64') |
+                  Where-Object { $_ -and (Test-Path (Join-Path $_ 'include\openssl\opensslv.h')) } |
+                  Select-Object -First 1
+          if (-not $ssl) { throw 'No OpenSSL development install on runner' }
+          "OPENSSL_ROOT_DIR=$ssl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Using OpenSSL at $ssl"
+
+      - name: Resolve Boost CONFIG package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = 'C:\local\boost_1_87_0'
+
+          # leewheel 的 deps/boost/CMakeLists.txt 强制 CONFIG 模式：
+          #   find_package(Boost 1.78 REQUIRED CONFIG COMPONENTS filesystem program_options iostreams regex thread)
+          # 预编译 Boost 通常自带 BoostConfig.cmake；若不带，则按实际 lib 动态补一个最小 config。
+          $cfg = Get-ChildItem -Path $root -Recurse -Filter 'BoostConfig.cmake' -ErrorAction SilentlyContinue |
+                  Select-Object -First 1
+          if ($cfg) {
+            $boostDir = $cfg.DirectoryName
+            Write-Host "Found upstream BoostConfig.cmake: $($cfg.FullName)"
+          } else {
+            Write-Host '::warning::预编译包没有 BoostConfig.cmake，按 lib64-msvc-14.3 实际库合成最小 CONFIG'
+            $libDir = Join-Path $root 'lib64-msvc-14.3'
+            $comps = @('filesystem','program_options','iostreams','regex','thread')
+            $libs = @{}
+            foreach ($c in $comps) {
+              $f = Get-ChildItem -Path $libDir -Filter "libboost_$c-*.lib" -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Name -notmatch '-gd-' } | Select-Object -First 1
+              if (-not $f) { throw "缺少 Boost 组件库: $c (libDir=$libDir)" }
+              $libs[$c] = $f.FullName.Replace('\','/')
+            }
+            $cmakeDir = Join-Path $root 'cmake\Boost-1.87.0'
+            New-Item -ItemType Directory -Force -Path $cmakeDir | Out-Null
+            $lines = @()
+            $lines += 'set(Boost_VERSION 1.87.0)'
+            $lines += 'set(Boost_FOUND TRUE)'
+            $lines += 'set(Boost_INCLUDE_DIRS "C:/local/boost_1_87_0")'
+            $lines += 'set(Boost_LIBRARY_DIRS "C:/local/boost_1_87_0/lib64-msvc-14.3")'
+            $lines += 'set(Boost_LIBRARIES Boost::filesystem Boost::program_options Boost::iostreams Boost::regex Boost::thread)'
+            foreach ($c in $comps) { $lines += "set(Boost_${c}_FOUND TRUE)" }
+            $lines += 'if(NOT TARGET Boost::headers)'
+            $lines += '  add_library(Boost::headers INTERFACE IMPORTED)'
+            $lines += '  set_target_properties(Boost::headers PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "C:/local/boost_1_87_0")'
+            $lines += 'endif()'
+            foreach ($c in $comps) {
+              $lines += "if(NOT TARGET Boost::$c)"
+              $lines += "  add_library(Boost::$c STATIC IMPORTED)"
+              $lines += "  set_target_properties(Boost::$c PROPERTIES IMPORTED_LOCATION `"$($libs[$c])`" INTERFACE_LINK_LIBRARIES Boost::headers)"
+              $lines += 'endif()'
+            }
+            $lines | Set-Content -Path (Join-Path $cmakeDir 'BoostConfig.cmake') -Encoding utf8
+            $boostDir = $cmakeDir
+            Write-Host "Generated $boostDir\BoostConfig.cmake"
+          }
+
+          "Boost_DIR=$boostDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Boost_DIR = $boostDir"
+
+      - name: Preflight CMake probe (fail fast, ~2 min)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $probe = Join-Path $env:RUNNER_TEMP 'boostprobe'
+          New-Item -ItemType Directory -Force -Path $probe | Out-Null
+          # 用字符串数组生成 CMakeLists，避免 here-string 结束符必须位于列 0 的坑
+          $lines = @(
+            'cmake_minimum_required(VERSION 3.20)',
+            'project(boostprobe CXX)',
+            'find_package(Boost 1.78 REQUIRED CONFIG COMPONENTS filesystem program_options iostreams regex thread)',
+            'message(STATUS "BOOST_PROBE_OK version=${Boost_VERSION} libs=${Boost_LIBRARIES}")'
+          )
+          $lines | Set-Content -Path (Join-Path $probe 'CMakeLists.txt') -Encoding utf8
+
+          # 故意不传 -DBoost_DIR，只依赖 GITHUB_ENV 的环境变量，
+          # 让这次预检与 ./acore.sh compiler build 的 find_package 条件完全一致。
+          cmake -S $probe -B (Join-Path $probe 'build') -G 'Visual Studio 17 2022' -A x64 2>&1 |
+            Tee-Object -FilePath (Join-Path $probe 'probe.log')
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host '::error::Boost CONFIG 预检失败；以下为诊断信息'
+            Get-ChildItem -Path 'C:\local\boost_1_87_0' -Recurse -Filter '*Config.cmake' -ErrorAction SilentlyContinue |
+              Select-Object -ExpandProperty FullName
+            Get-ChildItem -Path 'C:\local\boost_1_87_0\lib64-msvc-14.3' -Filter 'libboost_*.lib' -ErrorAction SilentlyContinue |
+              Select-Object -First 30 -ExpandProperty Name
+            throw 'Boost CONFIG probe failed; send probe.log back for iteration'
+          }
+          Write-Host 'BOOST PROBE OK -> 开始正式编译'
+
+      - name: Build worldserver
+        shell: bash
+        run: |
+          set -e
+          cd source
+          export CTOOLS_BUILD=all
+          ./acore.sh compiler build
+
+      - name: Collect artifact + PE import manifest
+        shell: bash
+        run: |
+          set -e
+          mkdir -p artifact
+          python - <<'PY'
+          import os, glob, struct, shutil, json, hashlib
+
+          hits = [p for p in glob.glob('source/**/worldserver.exe', recursive=True) if os.path.isfile(p)]
+          print('worldserver.exe candidates:')
+          for p in hits: print('  ', p, os.path.getsize(p))
+          if not hits: raise SystemExit('::error::未找到 worldserver.exe')
+          rel = [p for p in hits if 'release' in p.lower()]
+          exe = max(rel or hits, key=lambda p: os.path.getsize(p))
+          print('selected:', exe)
+          shutil.copy2(exe, 'artifact/worldserver.exe')
+
+          d = open('artifact/worldserver.exe', 'rb').read()
+          e = struct.unpack_from('<I', d, 0x3C)[0]
+          assert d[e:e+4] == b'PE\x00\x00', 'not a PE file'
+          coff = e + 4
+          machine, nsec, _, _, _, optsz, _ = struct.unpack_from('<HHIIIHH', d, coff)
+          opt = coff + 20
+          magic = struct.unpack_from('<H', d, opt)[0]
+          dd = opt + (112 if magic == 0x20b else 96)
+          imp_rva, _ = struct.unpack_from('<II', d, dd + 8)   # DataDirectory[1] = IMPORT
+          secs = []
+          s = opt + optsz
+          for i in range(nsec):
+              o = s + i * 40
+              vs, va, rs, rp = struct.unpack_from('<IIII', d, o + 8)
+              secs.append((va, vs, rp, rs))
+          def r2o(r):
+              for va, vs, rp, rs in secs:
+                  if va <= r < va + max(vs, rs): return rp + (r - va)
+              return None
+          dlls = []
+          off = r2o(imp_rva)
+          while off:
+              t = struct.unpack_from('<IIIII', d, off)
+              if t == (0, 0, 0, 0, 0): break
+              no = r2o(t[3])
+              if no is None: break
+              end = d.index(b'\0', no)
+              dlls.append(d[no:end].decode('ascii', 'replace'))
+              off += 20
+
+          info = {
+              'source_exe': exe,
+              'size_bytes': len(d),
+              'md5': hashlib.md5(d).hexdigest(),
+              'machine': hex(machine),
+              'pe': 'PE32+' if magic == 0x20b else 'PE32',
+              'import_dlls': dlls,
+              'note': '与线上 D:/COA-PUBLISH-REPACK/Server/worldserver.exe 的导入表比对后再决定替换',
+          }
+          with open('artifact/build-info.json', 'w', encoding='utf-8') as f:
+              json.dump(info, f, indent=2, ensure_ascii=False)
+          with open('artifact/imports.txt', 'w', encoding='utf-8') as f:
+              f.write('\n'.join(dlls) + '\n')
+          print('size =', len(d), '| md5 =', info['md5'][:12])
+          print('imports =', dlls)
+          PY
+
+          # 备用运行时 DLL：仅在替换后报缺 DLL 时使用，不默认覆盖线上文件
+          mkdir -p artifact/optional-dlls
+          for f in "C:/tools/mysql/current/lib/libmysql.dll" "C:/tools/mysql/current/bin/libmysql.dll" \
+                   "C:/Program Files/OpenSSL/libcrypto-3-x64.dll" "C:/Program Files/OpenSSL-Win64/bin/libcrypto-3-x64.dll"; do
+            if [ -f "$f" ]; then cp "$f" artifact/optional-dlls/ 2>/dev/null || true; fi
+          done
+          echo "--- artifact ---"
+          ls -lh artifact artifact/optional-dlls
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coa-worldserver-cooldown-sync
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 30
