@@ -39,7 +39,6 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 360
     env:
-      BOOST_ROOT: C:\local\boost_1_87_0
       Boost_ROOT: C:\local\boost_1_87_0
 
     steps:
